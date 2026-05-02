@@ -47,6 +47,10 @@
 
 // macOS 桌面音频采集器（ScreenCaptureKit）
 #include "MacDesktopAudioCapture.h"
+
+// Linux 桌面音频采集器（PipeWire loopback）
+#include "LinuxDesktopAudioCapture.h"
+
 #include "AudioDumpRecorder.h"
 
 namespace y2k
@@ -305,9 +309,10 @@ public:
         //     擦掉却没人补写，导致下次启动恢复到默认布局。
         persistAllSettings();
 
-        // -1) 停掉 Loopback / mac 桌面采集线程（若在跑）
+        // -1) 停掉 Loopback / mac / linux 桌面采集线程（若在跑）
         stopLoopbackCapture();
         stopMacDesktopAudioCapture();
+        stopLinuxDesktopAudioCapture();
 
         AudioDumpRecorder::instance().flushSummary();
 
@@ -708,13 +713,14 @@ private:
     //
     //   1) Microphone            —— 系统当前默认输入设备
     //                              sourceId = "input:default"
-    //   2) Output                —— 系统输出回环（Windows: WASAPI；
-    //                              macOS/Linux: 虚拟回环输入设备）
+    //   2) Output                —— 系统输出回环
+    //                              Windows : WASAPI Loopback
+    //                              macOS   : ScreenCaptureKit
+    //                              Linux   : PipeWire Loopback（降级到虚拟回环设备）
     //                              sourceId = "loopback:default"
     //
-    // 非 Windows 下也始终展示 Output；
-    // 若系统当前没有可用虚拟回环输入设备，用户选择后会在切换逻辑里
-    // 自动回退到 Microphone（不阻断 UI 入口）。
+    // 三平台均始终展示 Output；
+    // 若直接采集失败，切换逻辑里会自动回退，不阻断 UI 入口。
     // ----------------------------------------------------
     juce::String findPreferredVirtualLoopbackInputName() const
     {
@@ -899,11 +905,22 @@ private:
             if (cachedEditor != nullptr)
                 syncDropdownToCurrentDevice (*cachedEditor);
             return;
-           #else
-            // Linux：仍通过虚拟回环输入设备实现 Output。
+           #elif JUCE_LINUX
+            // Linux：优先使用 PipeWire Loopback 直接采集系统输出音频。
+            if (startLinuxDesktopAudioCapture())
+            {
+                DBG ("[Y2K] Linux PipeWire loopback capture started.");
+                return;
+            }
+
+            // PipeWire 不可用时回退到虚拟回环输入设备（BlackHole/VB-Cable 等）。
+            juce::Logger::writeToLog ("[Y2K] PipeWire capture unavailable ("
+                + (linuxDesktopCapture != nullptr ? linuxDesktopCapture->getLastError() : juce::String ("(null)"))
+                + "), falling back to virtual loopback input device.");
+
             if (enablePreferredVirtualLoopbackInput())
             {
-                DBG ("[Y2K] Virtual loopback input enabled.");
+                DBG ("[Y2K] Virtual loopback input enabled (PipeWire fallback).");
                 return;
             }
 
@@ -912,9 +929,13 @@ private:
                     .withIconType (juce::MessageBoxIconType::WarningIcon)
                     .withTitle ("System Loopback unavailable")
                     .withMessage (
-                        "A virtual loopback input device exists, but failed to open.\n\n"
-                        "Please verify your loopback app routing and audio permissions, then try again.\n\n"
-                        "Falling back to Microphone.")
+                        "Could not capture system audio output.\n\n"
+                        "PipeWire loopback failed:\n"
+                        + (linuxDesktopCapture != nullptr ? linuxDesktopCapture->getLastError()
+                                                          : juce::String ("(PipeWire not available)"))
+                        + "\n\nNo virtual loopback input device (e.g. snd-aloop / JACK) was found either.\n"
+                          "Install PipeWire (recommended) or set up a virtual loopback device, then try again.\n\n"
+                          "Falling back to Microphone.")
                     .withButton ("OK"),
                 nullptr);
 
@@ -930,6 +951,7 @@ private:
         // "Microphone Input" → 先停 Loopback，再启用默认输入设备
         stopLoopbackCapture();
         stopMacDesktopAudioCapture();
+        stopLinuxDesktopAudioCapture();
         virtualLoopbackInputActive.store (false, std::memory_order_release);
         enableDefaultInput();
 
@@ -1296,6 +1318,88 @@ private:
        #endif
     }
 
+    // ----------------------------------------------------
+    // Linux PipeWire Loopback —— 启停
+    //   与 macOS 的 startMacDesktopAudioCapture 完全对称：
+    //   · 先 detachHolderCallback() 防止 AnalyserHub 并发 push
+    //   · onAudio 在 PipeWire 分发线程执行 → prepare + pushStereo
+    //   · 失败时 attachHolderCallback() 恢复 JUCE 正常音频流
+    // ----------------------------------------------------
+    bool startLinuxDesktopAudioCapture()
+    {
+       #if JUCE_LINUX
+        if (pluginHolder == nullptr || pluginHolder->processor == nullptr)
+            return false;
+
+        if (linuxDesktopCapture == nullptr)
+            linuxDesktopCapture = std::make_unique<LinuxDesktopAudioCapture>();
+
+        auto* y2kProc = dynamic_cast<Y2KmeterAudioProcessor*> (pluginHolder->processor.get());
+        if (y2kProc == nullptr) return false;
+
+        captureTargetProcessor.store (y2kProc, std::memory_order_release);
+
+        // 断开 JUCE holder 的 audio callback，防止与 PipeWire 线程并发 push AnalyserHub
+        detachHolderCallback();
+        loopbackLastSampleRate.store (0.0, std::memory_order_release);
+
+        linuxDesktopCapture->onAudio = [this] (const float* L, const float* R, int n, double sr)
+        {
+            auto* proc = captureTargetProcessor.load (std::memory_order_acquire);
+            if (proc == nullptr) return;
+
+            // 采样率变化时重新 prepare（PipeWire 协商完成后第一包会触发一次）
+            const double cached = loopbackLastSampleRate.load (std::memory_order_acquire);
+            if (std::abs (cached - sr) > 0.5)
+            {
+                const int blk = juce::jmax (64, (int) (sr * 0.01));
+                proc->getAnalyserHub().prepare (sr, blk);
+                loopbackLastSampleRate.store (sr, std::memory_order_release);
+            }
+
+            auto& dump = AudioDumpRecorder::instance();
+            if (dump.isEnabled())
+                dump.push (AudioDumpRecorder::Route::output, L, R, n, sr);
+
+            if (! proc->isAnalysisActive()) return;
+
+            const double t0 = juce::Time::getMillisecondCounterHiRes();
+            proc->getAnalyserHub().pushStereo (L, R, n);
+            const double elapsedMs = juce::Time::getMillisecondCounterHiRes() - t0;
+            proc->registerLoopbackRenderTime (elapsedMs, n, sr);
+        };
+
+        if (! linuxDesktopCapture->start())
+        {
+            attachHolderCallback();
+            return false;
+        }
+
+        loopbackActive.store (true, std::memory_order_release);
+        virtualLoopbackInputActive.store (false, std::memory_order_release);
+        return true;
+       #else
+        return false;
+       #endif
+    }
+
+    void stopLinuxDesktopAudioCapture()
+    {
+       #if JUCE_LINUX
+        captureTargetProcessor.store (nullptr, std::memory_order_release);
+
+        if (linuxDesktopCapture != nullptr)
+        {
+            linuxDesktopCapture->onAudio = {};
+            linuxDesktopCapture->stop();
+        }
+
+        loopbackActive.store (false, std::memory_order_release);
+        loopbackLastSampleRate.store (0.0, std::memory_order_release);
+        attachHolderCallback();
+       #endif
+    }
+
     // 根据 AudioDeviceManager 当前状态，把下拉框选择回到"真实正在使用的输入设备"
 
     void syncDropdownToCurrentDevice (Y2KmeterAudioProcessorEditor& editor)
@@ -1336,7 +1440,10 @@ private:
     std::atomic<Y2KmeterAudioProcessor*>            captureTargetProcessor { nullptr };
 
     // macOS：基于 ScreenCaptureKit 的桌面音频采集（不依赖 BlackHole）
-    std::unique_ptr<MacDesktopAudioCapture>         macDesktopCapture;
+    // std::unique_ptr<MacDesktopAudioCapture>         macDesktopCapture;
+
+    // Linux：基于 PipeWire Loopback 的桌面音频采集（优先于虚拟回环设备）
+    std::unique_ptr<LinuxDesktopAudioCapture>       linuxDesktopCapture;
 
     // 非 Windows 的 "Output" 语义通过虚拟回环输入设备实现（BlackHole/Loopback/...）
     std::atomic<bool>                               virtualLoopbackInputActive { false };

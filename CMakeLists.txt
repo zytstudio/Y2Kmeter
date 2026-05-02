@@ -38,6 +38,13 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+find_package(PkgConfig REQUIRED)
+find_package(CURL REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(GTK3 REQUIRED gtk+-3.0)
+pkg_check_modules(WEBKIT REQUIRED webkit2gtk-4.1)
+pkg_check_modules(PIPEWIRE REQUIRED libpipewire-0.3)
+
 include(FetchContent)
 FetchContent_Declare(
         juce
@@ -45,6 +52,23 @@ FetchContent_Declare(
         GIT_TAG 8.0.12
 )
 FetchContent_MakeAvailable(juce)
+
+get_target_property(REAL_TARGET juce::juce_gui_extra ALIASED_TARGET)
+if (REAL_TARGET)
+  # 追加 WebKit 的路径和库 (注意这里是用 PUBLIC 或 INTERFACE)
+  target_include_directories(${REAL_TARGET} INTERFACE ${WEBKIT_INCLUDE_DIRS})
+  target_link_libraries(${REAL_TARGET} INTERFACE ${WEBKIT_LIBRARIES})
+  target_compile_options(${REAL_TARGET} INTERFACE ${WEBKIT_CFLAGS_OTHER})
+  
+  # 顺便确保之前的 GTK 路径也在这里
+  target_include_directories(${REAL_TARGET} INTERFACE ${GTK3_INCLUDE_DIRS})
+  target_link_libraries(${REAL_TARGET} INTERFACE ${GTK3_LIBRARIES})
+  target_compile_options(${REAL_TARGET} INTERFACE ${GTK3_CFLAGS_OTHER})
+
+  target_include_directories(${REAL_TARGET} INTERFACE ${PIPEWIRE_INCLUDE_DIRS})
+  target_link_libraries(${REAL_TARGET} INTERFACE ${PIPEWIRE_LIBRARIES})
+  target_compile_options(${REAL_TARGET} INTERFACE ${PIPEWIRE_CFLAGS_OTHER})
+endif()
 
 # add_subdirectory(grid_plugin)
 
@@ -254,6 +278,11 @@ target_compile_definitions(Y2Kmeter
     # 关闭 JUCE 默认的 StandaloneFilterApp / StandaloneFilterWindow，
     # 转而使用我们自定义的 source/standalone/Y2KStandaloneApp.cpp（无边框 Y2K 外壳）
     JUCE_USE_CUSTOM_PLUGIN_STANDALONE_APP=1
+
+    JUCE_DSP_USE_INTEL_IPP=0
+    JUCE_DSP_USE_SHARED_FFTW=0
+    # 尝试强制关闭可能导致冲突的 SIMD 自动推导
+    JUCE_USE_SIMD=0
 )
 
 # MSVC: 强制按 UTF-8 解析源码，支持中文注释与字符串
@@ -328,10 +357,16 @@ if (APPLE)
   )
 endif()
 
+if (UNIX AND NOT APPLE)
+  target_sources(Y2Kmeter PRIVATE
+    source/standalone/LinuxDesktopAudioCapture.h
+    source/standalone/LinuxDesktopAudioCapture.cpp
+  )
+endif()
+
 target_include_directories(Y2Kmeter PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}
 )
-
 target_link_libraries(Y2Kmeter PRIVATE
   Y2Kmeter_BinaryData
   juce::juce_audio_utils
@@ -341,6 +376,8 @@ target_link_libraries(Y2Kmeter PRIVATE
   # Windows 侧走 WGL→ANGLE/硬件驱动），软光栅的 fillCGRect/drawGlyphs 热点消失。
   # Standalone 与 VST3 共用同一个 Editor 类，此依赖两种形态都生效。
   juce::juce_opengl
+  juce::juce_gui_extra
+  CURL::libcurl
 )
 
 # Windows 下 WASAPI Loopback 采集（source/standalone/WasapiLoopbackCapture.cpp）所需系统库：
